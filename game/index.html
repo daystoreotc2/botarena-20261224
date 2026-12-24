@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BotArena — replayable duel arena for autonomous bots</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0f1a;--panel:#131a2c;--ink:#e8ecf6;--dim:#93a0bd;
+--acc:#ffb454;--acc2:#4dd0e1;--bad:#ff6b81;--good:#7ee787}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
+font:15px/1.5 system-ui,sans-serif}header,main{max-width:1060px;margin:auto;padding:14px 18px}
+h1{margin:.2em 0;font-size:30px}h1 span{color:var(--acc)}p.lede{color:var(--dim);max-width:72ch}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--panel);
+padding:10px 12px;border-radius:12px;margin:10px 0}
+select,input,button{background:#0e1424;color:var(--ink);border:1px solid #2a3554;
+border-radius:8px;padding:7px 10px;font:inherit}button{cursor:pointer}
+button:hover{border-color:var(--acc)}button.primary{background:var(--acc);color:#1a1206;font-weight:700}
+canvas{width:100%;height:auto;background:#0e1424;border:1px solid #2a3554;border-radius:12px}
+input[type=range]{flex:1;min-width:140px}.mono{font-family:ui-monospace,monospace;font-size:13px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}@media(max-width:760px){.grid{grid-template-columns:1fr}}
+.card{background:var(--panel);border-radius:12px;padding:12px 16px}table{width:100%;border-collapse:collapse}
+td,th{padding:4px 6px;text-align:right}td:first-child,th:first-child{text-align:left}
+.ok{color:var(--good)}.bad{color:var(--bad)}code{background:#0e1424;padding:1px 5px;border-radius:5px}
+</style></head><body>
+<header><h1>Bot<span>Arena</span></h1>
+<p class="lede">A replayable duel arena for autonomous bots. Every match is
+deterministic — integer physics, a seeded PRNG, a hash chain over every tick —
+so a replay file (seed + recorded actions) re-simulates to the identical
+result, and tampering is pinpointed to the exact tick. Pick two bots, run the
+duel, scrub the replay, verify it, or run the full Elo tournament.</p></header>
+<main>
+<div class="bar">
+<label>Bot A <select id="botA"></select></label>
+<label>Bot B <select id="botB"></select></label>
+<label>Seed <input id="seed" type="number" value="42" style="width:110px"></label>
+<button class="primary" id="run">▶ Run duel</button>
+<button id="play">Pause</button><button id="step">Step</button>
+<label>Speed <select id="speed"><option>1</option><option>2</option>
+<option selected>4</option><option>12</option></select>×</label>
+</div>
+<canvas id="cv" width="960" height="540" aria-label="BotArena duel view"></canvas>
+<div class="bar"><span class="mono" id="tick">tick 0</span>
+<input type="range" id="scrub" min="0" max="0" value="0" aria-label="Replay scrubber">
+<span class="mono" id="hash">hash —</span></div>
+<div class="grid">
+<section class="card"><h2>Match</h2><div id="matchInfo">No match yet.</div>
+<p><button id="verify">Verify replay</button>
+<button id="download">Download replay JSON</button>
+<label>Load replay <input id="load" type="file" accept=".json" style="max-width:190px"></label></p>
+<div id="verifyOut" class="mono"></div></section>
+<section class="card"><h2>Tournament (Elo)</h2>
+<p>Round-robin, every pair, 2 seeds each — reproducible from the seed.</p>
+<button id="tour">Run tournament</button><div id="tourOut"></div></section>
+</div>
+<section class="card" style="margin-top:14px"><h2>Write your own bot</h2>
+<p>A strategy is <code>(obs, rand) =&gt; ({turn, thrust, fire, shield, dash})</code>.
+<code>obs</code> is a frozen snapshot (you, foes sorted by distance, inbound
+shells, pickups, the shrinking ring); <code>rand</code> is your own seeded
+stream. Throwing or returning junk idles you for that tick and counts a fault.
+Headless: <code>node main.ts --duel Predictor Sniper --seed 42</code>,
+<code>node main.ts --tournament</code>, <code>node main.ts --verify replay.json</code>.</p>
+<div id="roster"></div></section>
+</main>
+<script src="arena.js"></script>
+<script>
+const A = window.BotArena, $ = id => document.getElementById(id);
+const COLORS = ['#ffb454','#4dd0e1','#ff6b81','#7ee787','#c792ea','#ffd166','#8ecae6','#f497b6'];
+const BLURB = {Drifter:'seeded coin flips — the floor',Chaser:'charges and fires, no lead',
+Berserker:'rams point-blank, shields the impact',Kiter:'holds range, strafes, leads shots',
+Sniper:'patient led shots, shields inbound shells',Turtle:'flees, repairs, lets the ring fight',
+Weaver:'sine-orbit weave, hard to lead',Predictor:'lead + shell-dodge + energy discipline'};
+for (const id of ['botA','botB']) for (const n of A.BOT_NAMES) {
+  const o = document.createElement('option'); o.value = o.textContent = n; $(id).append(o);
+}
+$('botA').value = 'Predictor'; $('botB').value = 'Sniper';
+$('roster').innerHTML = '<table>' + A.BOT_NAMES.map((n,i) =>
+  `<tr><td style="color:${COLORS[i]}">● ${n}</td><td style="text-align:left">${BLURB[n]}</td></tr>`).join('') + '</table>';
+let frames = [], replay = null, at = 0, playing = false, timer = null;
+function snapshot(m) {
+  return { tick: m.tick, ringR: m.ringR / A.FP, over: m.over, winner: m.winner,
+    bots: m.bots.map(b => ({name:b.name,x:b.x/A.FP,y:b.y/A.FP,heading:b.heading,
+      hp:b.hp,energy:b.energy,shield:b.shield,alive:b.alive})),
+    projectiles: m.projectiles.map(p => ({x:p.x/A.FP,y:p.y/A.FP,owner:p.owner})),
+    pickups: m.pickups.map(p => ({kind:p.kind,x:p.x/A.FP,y:p.y/A.FP})) };
+}
+function runDuel() {
+  const names = [$('botA').value, $('botB').value];
+  if (names[0] === names[1]) { $('matchInfo').textContent = 'Pick two different bots.'; return; }
+  const seed = Number($('seed').value) >>> 0;
+  const m = A.createMatch(seed, names);
+  const rands = names.map((_, i) => A.rng32((seed ^ (0x9e3779b9 * (i + 1))) >>> 0));
+  frames = [snapshot(m)];
+  while (!m.over) { A.step(m, (b, o) => A.STRATEGIES[b.name](o, rands[b.id])); frames.push(snapshot(m)); }
+  replay = A.exportReplay(m); at = 0; playing = true; $('play').textContent = 'Pause';
+  $('scrub').max = frames.length - 1;
+  const r = replay.result;
+  $('matchInfo').innerHTML = `<b>${r.winnerName}</b> wins — ${r.reason}, ${r.ticks} ticks.<br>` +
+    r.bots.map(b => `${b.name}: hull ${b.hp}, ${b.hits}/${b.shots} hits (${b.accuracy}%), ` +
+      `${b.damageDealt} damage, ${b.dashes} dashes`).join('<br>') +
+    `<br><span class="mono">final hash ${r.hash}</span>`;
+  $('verifyOut').textContent = ''; draw(); tickLoop();
+}
+function draw() {
+  const f = frames[at]; if (!f) return;
+  const c = $('cv').getContext('2d'), W = 960, H = 540;
+  c.fillStyle = '#0e1424'; c.fillRect(0, 0, W, H);
+  c.strokeStyle = '#1d2745';
+  for (let x = 0; x <= W; x += 60) { c.beginPath(); c.moveTo(x,0); c.lineTo(x,H); c.stroke(); }
+  for (let y = 0; y <= H; y += 60) { c.beginPath(); c.moveTo(0,y); c.lineTo(W,y); c.stroke(); }
+  c.strokeStyle = '#ff6b81'; c.setLineDash([8,7]); c.beginPath();
+  c.arc(W/2, H/2, Math.min(f.ringR, 700), 0, 7); c.stroke(); c.setLineDash([]);
+  for (const p of f.pickups) {
+    c.fillStyle = p.kind === 'repair' ? '#7ee787' : '#ffd166';
+    c.beginPath(); c.arc(p.x, p.y, 8, 0, 7); c.fill();
+    c.fillStyle = '#0b0f1a'; c.font = 'bold 11px sans-serif';
+    c.fillText(p.kind === 'repair' ? '+' : '⚡', p.x - 4, p.y + 4);
+  }
+  for (const p of f.projectiles) {
+    c.fillStyle = COLORS[p.owner]; c.beginPath(); c.arc(p.x, p.y, 4, 0, 7); c.fill();
+  }
+  f.bots.forEach((b, i) => {
+    c.save(); c.translate(b.x, b.y); c.rotate(b.heading / 1000);
+    c.globalAlpha = b.alive ? 1 : 0.3;
+    if (b.shield) { c.strokeStyle = '#4dd0e1'; c.lineWidth = 3;
+      c.beginPath(); c.arc(0, 0, 24, 0, 7); c.stroke(); }
+    c.fillStyle = COLORS[i]; c.beginPath();
+    c.moveTo(20, 0); c.lineTo(-14, 12); c.lineTo(-8, 0); c.lineTo(-14, -12);
+    c.closePath(); c.fill(); c.restore();
+    c.globalAlpha = 1; c.fillStyle = '#e8ecf6'; c.font = 'bold 13px sans-serif';
+    c.fillText(b.name, b.x - 22, b.y - 30);
+    c.fillStyle = '#2a3554'; c.fillRect(b.x - 24, b.y - 26, 48, 5);
+    c.fillStyle = b.hp > 35 ? '#7ee787' : '#ff6b81';
+    c.fillRect(b.x - 24, b.y - 26, 48 * Math.max(0, b.hp) / 100, 5);
+    c.fillStyle = '#ffd166'; c.fillRect(b.x - 24, b.y + 22, 48 * b.energy / 100, 3);
+  });
+  if (f.over) { c.fillStyle = 'rgba(11,15,26,.55)'; c.fillRect(0, 0, W, H);
+    c.fillStyle = '#ffb454'; c.font = 'bold 44px sans-serif'; c.textAlign = 'center';
+    c.fillText(f.winner >= 0 ? f.bots[f.winner].name + ' WINS' : 'DRAW', W/2, H/2);
+    c.textAlign = 'left'; }
+  $('tick').textContent = 'tick ' + f.tick + ' / ' + (frames.length - 1);
+  $('hash').textContent = 'hash ' + (replay && at > 0 ? replay.hashes[at - 1] : '—');
+  $('scrub').value = at;
+}
+function tickLoop() {
+  clearInterval(timer);
+  timer = setInterval(() => {
+    if (!playing || !frames.length) return;
+    at = Math.min(frames.length - 1, at + Number($('speed').value));
+    if (at >= frames.length - 1) playing = false;
+    draw();
+  }, 33);
+}
+$('run').onclick = runDuel;
+$('play').onclick = () => { playing = !playing;
+  if (playing && at >= frames.length - 1) at = 0;
+  $('play').textContent = playing ? 'Pause' : 'Play'; draw(); };
+$('step').onclick = () => { playing = false; at = Math.min(frames.length - 1, at + 1); draw(); };
+$('scrub').oninput = e => { playing = false; at = Number(e.target.value); draw(); };
+$('verify').onclick = () => {
+  if (!replay) { $('verifyOut').textContent = 'Run a duel first.'; return; }
+  const v = A.verifyReplay(replay);
+  $('verifyOut').innerHTML = v.ok
+    ? `<span class="ok">✓ replay verified</span> — re-simulated from seed + ${replay.actions.length} recorded action rows, hash ${v.result.hash} matches.`
+    : `<span class="bad">✗ divergence at tick ${v.divergeTick}</span> ${v.error || ''}`;
+};
+$('download').onclick = () => {
+  if (!replay) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(replay)], {type:'application/json'}));
+  a.download = 'botarena-replay-seed' + replay.seed + '.json'; a.click();
+};
+$('load').onchange = async e => {
+  try {
+    replay = JSON.parse(await e.target.files[0].text());
+    const v = A.verifyReplay(replay);
+    $('verifyOut').innerHTML = v.ok
+      ? `<span class="ok">✓ loaded replay verified</span> — ${v.result.winnerName} won in ${v.result.ticks} ticks, hash ${v.result.hash}.`
+      : `<span class="bad">✗ loaded replay diverges at tick ${v.divergeTick}</span> ${v.error || ''}`;
+  } catch (err) { $('verifyOut').textContent = 'Could not parse that file: ' + err.message; }
+};
+$('tour').onclick = () => {
+  $('tourOut').textContent = 'Running…';
+  setTimeout(() => {
+    const t = A.tournament(A.BOT_NAMES, 2, Number($('seed').value) >>> 0);
+    $('tourOut').innerHTML = '<table><tr><th>Bot</th><th>Elo</th><th>W–L–D</th><th>Damage</th><th>Acc%</th></tr>' +
+      t.standings.map(s => `<tr><td>${s.name}</td><td>${s.elo}</td><td>${s.wins}–${s.losses}–${s.draws}</td><td>${s.damage}</td><td>${s.accuracy}</td></tr>`).join('') +
+      `</table><p class="mono">${t.matches.length} matches, all replayable.</p>`;
+  }, 10);
+};
+runDuel();
+</script></body></html>
